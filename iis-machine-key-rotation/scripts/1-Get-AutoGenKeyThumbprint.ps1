@@ -13,8 +13,21 @@
       - HKLM\SOFTWARE\Microsoft\ASP.NET\<ver>\AutoGenKeys\<SID>   (64-bit and 32-bit views)
       - HKU\<SID>\Software\Microsoft\ASP.NET\<ver>                (user profile hive)
 
-    It cannot read keys kept as LSA secrets (pools running as LocalSystem or an
-    administrator account). Those pools show "No key found".
+    It also reports each pool's KeyMode, which decides how the key is rotated:
+      Persisted (HKLM)     key stored in HKLM; thumbprint shown
+      Persisted (profile)  key stored in the account's profile (LoadUserProfile True,
+                           NetworkService, LocalService); thumbprint shown
+      Memory-only          LoadUserProfile False and no HKLM key: the key is never
+                           stored and changes at every restart. No thumbprint is
+                           possible; prove rotation with the replay test.
+      LSA secret           LocalSystem or an administrator account; cannot be read
+                           or rotated by these scripts. Use an explicit <machineKey>.
+
+    A memory-only pool can still have an old key left in its profile from when
+    LoadUserProfile was True. It is shown as STALE; script 2 deletes it.
+
+    None of this applies to an app that has an explicit <machineKey> in a config
+    file: that key is used instead, and these scripts do not see it.
 
     The thumbprint is of the stored master key. With IsolateApps, each app's
     working key is derived from it, so it will not match any key in a config file,
@@ -101,12 +114,46 @@ function Read-AutoGenKey($Store) {
     finally { $k.Close() }
 }
 
-function Get-PoolKeyReport($Pool) {
+function Test-HklmKeyProvisioned([string]$Sid) {
+    # True if an HKLM AutoGenKeys\<SID> key exists (set up by aspnet_regiis -ga or a script).
+    foreach ($ver in '4.0.30319.0', '2.0.50727.0') {
+        foreach ($view in 'Registry64', 'Registry32') {
+            $k = Open-RegKey 'LocalMachine' $view "SOFTWARE\Microsoft\ASP.NET\$ver\AutoGenKeys\$Sid"
+            if ($k) { $k.Close(); return $true }
+        }
+    }
+    $false
+}
+
+function Get-AdminSids {
+    try { @(Get-LocalGroupMember -SID 'S-1-5-32-544' | ForEach-Object { $_.SID.Value }) }
+    catch { Write-Warning 'Could not list the local Administrators group; admin accounts will not be detected.'; @() }
+}
+
+function Get-KeyMode($Pool, [string]$Sid, $AdminSids) {
+    # Where ASP.NET keeps this pool's auto-generated key:
+    #   'LSA secret'          LocalSystem or a local administrator account - these scripts cannot read or rotate it
+    #   'Persisted (HKLM)'    an HKLM AutoGenKeys\<SID> key exists
+    #   'Persisted (profile)' the account's profile is loaded (LoadUserProfile True, NetworkService, LocalService)
+    #   'Memory-only'         LoadUserProfile False and no HKLM key: a new key at every restart
+    #   'Unknown'             the account could not be resolved
+    $type = [string]$Pool.processModel.identityType
+    if ($type -eq 'LocalSystem' -or ($Sid -and $AdminSids -contains $Sid)) { return 'LSA secret' }
+    if (-not $Sid) { return 'Unknown' }
+    if (Test-HklmKeyProvisioned $Sid) { return 'Persisted (HKLM)' }
+    if ($type -in 'NetworkService', 'LocalService') { return 'Persisted (profile)' }
+    if ([string]$Pool.processModel.loadUserProfile -eq 'False') { return 'Memory-only' }
+    'Persisted (profile)'
+}
+
+function Get-PoolKeyReport($Pool, $AdminSids) {
     $account = Get-PoolAccount $Pool
     $sid = ConvertTo-Sid $account
+    $mode = Get-KeyMode $Pool $sid $AdminSids
     $row = [ordered]@{
         Server = $env:COMPUTERNAME; Pool = $Pool.Name; PoolState = [string]$Pool.state
-        Account = $account; Sid = $sid; Store = ''; ValueName = ''; CreatedUtc = ''; Thumbprint = ''; Note = ''
+        Account = $account; Sid = $sid; LoadUserProfile = [string]$Pool.processModel.loadUserProfile
+        KeyMode = $mode; Store = ''; ValueName = ''; CreatedUtc = ''; Thumbprint = ''; Note = ''
     }
     if (-not $sid) { $row.Note = 'Account could not be resolved to a SID'; return [pscustomobject]$row }
 
@@ -119,13 +166,16 @@ function Get-PoolKeyReport($Pool) {
         foreach ($k in $row.Keys) { $out[$k] = $row[$k] }
         $out.Store = "$($s.Label): $($s.Path)"; $out.ValueName = $s.ValueName
         $out.CreatedUtc = $hit.CreatedUtc; $out.Thumbprint = $hit.Thumbprint
+        if ($mode -eq 'Memory-only' -and $s.Hive -eq 'Users') {
+            $out.Note = 'STALE: not used while LoadUserProfile is False, but would come back if it is set to True. Delete it with script 2.'
+        }
         [pscustomobject]$out
     }
     if (-not $found) {
-        $row.Note = if ([string]$Pool.processModel.identityType -eq 'LocalSystem') {
-            'Key is an LSA secret (LocalSystem); this script cannot read it'
-        } else {
-            'No key found: browse the app first; or the pool is stopped (profile hive not loaded); or the account is an administrator (LSA secret); or the key is memory-only'
+        $row.Note = switch ($mode) {
+            'LSA secret'  { 'Key is an LSA secret (LocalSystem or administrator account); these scripts cannot read or rotate it. Use an explicit <machineKey>.' }
+            'Memory-only' { 'MEMORY-ONLY: key is never stored and changes at every restart (unless an explicit <machineKey> applies). Prove rotation with the replay test after a recycle.' }
+            default       { 'No key found: browse the app first, or start the pool (a profile hive is only loaded while its pool runs). If it stays empty, the key is memory-only or an explicit <machineKey> applies.' }
         }
         [pscustomobject]$row
     }
@@ -138,9 +188,10 @@ if ($AppPool) {
     if ($missing) { throw "App pool(s) not found: $($missing -join ', ')" }
 }
 
-$report = foreach ($p in $pools) { Get-PoolKeyReport $p }
+$adminSids = Get-AdminSids
+$report = foreach ($p in $pools) { Get-PoolKeyReport $p $adminSids }
 
-$report | Format-List Pool, PoolState, Account, Store, CreatedUtc, Thumbprint, Note
+$report | Format-List Pool, PoolState, Account, LoadUserProfile, KeyMode, Store, CreatedUtc, Thumbprint, Note
 
 if ($OutCsv) {
     $report | Export-Csv -Path $OutCsv -NoTypeInformation

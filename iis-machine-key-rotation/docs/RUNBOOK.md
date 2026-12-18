@@ -22,6 +22,7 @@ It applies to **standalone (single) IIS servers** whose `<machineKey>` is set to
 - [4. Script 2: rotate the key](#4-script-2-rotate-the-key)
 - [5. Script 3: confirm the new key](#5-script-3-confirm-the-new-key)
 - [6. End-to-end procedure](#6-end-to-end-procedure)
+  - [6a. Memory-only pools](#6a-memory-only-pools)
 - [7. Proving the application uses the new key](#7-proving-the-application-uses-the-new-key)
 - [8. Running on remote servers](#8-running-on-remote-servers)
 - [9. Troubleshooting](#9-troubleshooting)
@@ -35,14 +36,36 @@ With `AutoGenerate`, ASP.NET creates one random **master key per app pool identi
 in the registry. With `IsolateApps` (the default), each application's working key is derived from
 that master key, so a new master key changes every derived key.
 
-Where the master key is stored depends on the app pool identity:
+An **application pool** runs one or more web apps in its own worker process (`w3wp.exe`), under
+a Windows account called its **identity** (by default `ApplicationPoolIdentity`, a virtual account
+`IIS APPPOOL\<pool name>` unique to each pool). The pool setting **Load User Profile** decides
+whether Windows loads that account's registry profile when the worker starts. You can check both in
+IIS Manager → *Application Pools* → select the pool → *Advanced Settings* → *Process Model*, or
+with PowerShell:
 
-| App pool identity | Location of the master key | Handled by these scripts? |
-|---|---|---|
-| `ApplicationPoolIdentity`, user profile not loaded | `HKLM\SOFTWARE\Microsoft\ASP.NET\<ver>\AutoGenKeys\<SID>` | Yes |
-| `ApplicationPoolIdentity` with *Load User Profile* = True, `NetworkService`, `LocalService`, low-privilege custom account with a profile | `HKU\<SID>\Software\Microsoft\ASP.NET\<ver>` (value `AutoGenKeyV4`) | Yes |
-| `LocalSystem`, or a custom account in the local Administrators group | LSA secret `L$ASP.NETAutoGenKeysV44.0.30319.0` | **No** — use an explicit key |
-| Low-privilege custom account, no user profile | Not stored; a new random key every time the process starts | **No** — use an explicit key |
+```powershell
+Get-ChildItem IIS:\AppPools | Select-Object Name,
+    @{ n = 'Identity'; e = { $_.processModel.identityType } },
+    @{ n = 'LoadUserProfile'; e = { $_.processModel.loadUserProfile } }
+```
+
+Where the master key is stored depends on the identity and on Load User Profile. The scripts
+report this as the pool's **KeyMode**:
+
+| App pool | Location of the master key | KeyMode | How to rotate and prove it |
+|---|---|---|---|
+| Any identity with an `HKLM\...\AutoGenKeys\<SID>` key set up (by `aspnet_regiis -ga` or a script) | `HKLM\SOFTWARE\Microsoft\ASP.NET\<ver>\AutoGenKeys\<SID>` | Persisted (HKLM) | Scripts 1–3, thumbprint + replay test |
+| *Load User Profile* = True, or `NetworkService` / `LocalService` | `HKU\<SID>\Software\Microsoft\ASP.NET\<ver>` (value `AutoGenKeyV4`) | Persisted (profile) | Scripts 1–3, thumbprint + replay test |
+| *Load User Profile* = False and no HKLM key | **Nowhere — memory only.** A new key every time the application restarts | Memory-only | A recycle *is* the rotation; prove it with the replay test ([section 6a](#6a-memory-only-pools)) |
+| `LocalSystem`, or a custom account in the local Administrators group | LSA secret `L$ASP.NETAutoGenKeysV44.0.30319.0` | LSA secret | **Not handled** — move the app to an explicit key |
+
+Microsoft documents the memory-only behaviour in KB2915218: with Load User Profile = False, the
+profile registry is unavailable, so a new key is created each time the application restarts. An
+HKLM `AutoGenKeys\<SID>` key exists only if someone created it; it is not created automatically.
+
+> **Correction (18 Dec 2026):** the first version of this runbook said `ApplicationPoolIdentity`
+> pools without a profile store their key in HKLM automatically. That is only true when the HKLM key
+> has been set up. Otherwise the key is memory-only, which was confirmed in testing.
 
 `<ver>` is `4.0.30319.0` for .NET 4.x (value `AutoGenKeyV4`) and `2.0.50727.0` for .NET 2.0/3.5
 (value `AutoGenKey`). A 32-bit app pool on 64-bit Windows can use the 32-bit registry view
@@ -60,12 +83,12 @@ the stored value.
 
 ### A known risk with deleting the key
 
-Deleting the registry value and letting ASP.NET create a new one is the only way to rotate while
-keeping `AutoGenerate`. However, at least one administrator reported that after deleting the value
+For **persisted** keys, deleting the registry value and letting ASP.NET create a new one is the only
+way to rotate while keeping `AutoGenerate`. However, at least one administrator reported that after deleting the value
 and rebooting, the **same** key came back. No confirmed explanation has been published. That is why
 script 3 exists: never assume the rotation worked — check it, and check again after a reboot.
 If a pool shows `NOT ROTATED`, move it to an explicit key (see the
-[advisory](./ADVISORY-single-server-machine-keys.md)).
+[advisory](./ADVISORY-machine-keys.md)).
 
 ---
 
@@ -153,6 +176,8 @@ Get-Help .\3-Test-AutoGenKeyRotation.ps1 -Parameter BaselineCsv
 For each app pool it works out the identity and SID, looks in every location listed in
 [section 1](#1-background-where-auto-generated-keys-live), and reports:
 
+- the pool's **KeyMode** (Persisted (HKLM), Persisted (profile), Memory-only or LSA secret) and its
+  Load User Profile setting,
 - where the key is stored,
 - when the key was created (`AutoGenKeyCreationTime`, UTC),
 - the SHA-256 thumbprint of the key.
@@ -190,13 +215,23 @@ $running = (Get-ChildItem IIS:\AppPools | Where-Object State -eq 'Started').Name
 ### Example output
 
 ```
-Pool       : PortalPool
-PoolState  : Started
-Account    : IIS APPPOOL\PortalPool
-Store      : HKLM 64-bit: SOFTWARE\Microsoft\ASP.NET\4.0.30319.0\AutoGenKeys\S-1-5-82-...
-CreatedUtc : 2024-01-02 03:04:05
-Thumbprint : 5A648D8015900D89664E00E125DF179636301A2D8FA191C1AA2BD9358EA53A69
-Note       :
+Pool            : PortalPool
+PoolState       : Started
+Account         : IIS APPPOOL\PortalPool
+LoadUserProfile : True
+KeyMode         : Persisted (profile)
+Store           : Profile hive: S-1-5-82-...\Software\Microsoft\ASP.NET\4.0.30319.0
+CreatedUtc      : 2024-01-02 03:04:05
+Thumbprint      : 5A648D8015900D89664E00E125DF179636301A2D8FA191C1AA2BD9358EA53A69
+Note            :
+
+Pool            : LegacyPool
+LoadUserProfile : False
+KeyMode         : Memory-only
+Store           :
+Thumbprint      :
+Note            : MEMORY-ONLY: key is never stored and changes at every restart (unless an explicit
+                  <machineKey> applies). Prove rotation with the replay test after a recycle.
 
 WARNING: These pools share one identity and one key; rotate them together: SvcA, SvcB
 ```
@@ -204,17 +239,19 @@ WARNING: These pools share one identity and one key; rotate them together: SvcA,
 A pool can appear more than once if a key exists in more than one location (for example an old
 key in the profile hive and a newer one in HKLM). Rotate both.
 
-### When a pool shows "No key found"
+### Notes you may see
 
 | Note | Meaning | What to do |
 |---|---|---|
-| `Key is an LSA secret (LocalSystem)` | The pool runs as LocalSystem | Use an explicit key for that app |
-| `No key found: browse the app first; ...` | Key not created yet, pool stopped (profile hive not loaded), admin account (LSA secret) or memory-only key | Start the pool, browse the app, run again. If still empty, use an explicit key |
+| `MEMORY-ONLY: ...` | Load User Profile = False and no HKLM key. Nothing is stored, so there is no thumbprint | Follow [section 6a](#6a-memory-only-pools) |
+| `STALE: not used while LoadUserProfile is False ...` | A memory-only pool still has an old key in its profile from when Load User Profile was True. Not in use now, but it would come back if the setting were changed | Run script 2 on that pool to delete it |
+| `Key is an LSA secret ...` | The pool runs as LocalSystem or an administrator account | Move the app to an explicit key, and change the identity |
+| `No key found: browse the app first ...` | Key not created yet, or the pool is stopped (profile hive not loaded) | Start the pool, browse the app, run again. If still empty, check whether an explicit `<machineKey>` applies |
 | `Account could not be resolved to a SID` | The configured account does not exist or the domain is unreachable | Fix the pool identity |
 
 ### CSV columns
 
-`Server, Pool, PoolState, Account, Sid, Store, ValueName, CreatedUtc, Thumbprint, Note`
+`Server, Pool, PoolState, Account, Sid, LoadUserProfile, KeyMode, Store, ValueName, CreatedUtc, Thumbprint, Note`
 
 ---
 
@@ -237,6 +274,10 @@ key in the profile hive and a newer one in HKLM). Rotate both.
    change.
 6. Starts the pools that were running before — **even if a step failed** (it uses `try/finally`).
 7. Optionally requests the URLs you give, so ASP.NET creates the new key straight away.
+
+For **memory-only** pools there is nothing stored to delete: the stop and start *is* the rotation.
+The script says so, and still deletes any stale key left in the pool's profile so it cannot return
+if Load User Profile is later set to True. Prove the rotation with the replay test.
 
 It does **not** back up the old key. A backup would be a copy of a key that may have been stolen,
 and restoring it would undo the rotation.
@@ -299,7 +340,9 @@ Done. Browse each app (if you gave no -WarmUpUrl), then run step 3:
 | `... runs as LocalSystem; its key is an LSA secret` | Refused. Use an explicit key. |
 | `... runs as an administrator account; its key is an LSA secret` | Refused. Use an explicit key, and stop running the pool as an admin. |
 | `Also included because they share an identity (and key): X` | Pool X shares the key and is rotated too. |
-| `Nothing was deleted for <SID>` | No stored key was found. The key is memory-only or an LSA secret (for example through an admin group the script could not see). Use an explicit key. |
+| `Key mode per pool: ...` | Shows how each pool's key is kept, before anything changes. |
+| `<pools>: memory-only, nothing stored to delete. The restart rotates the key.` | Expected for memory-only pools. Prove it with the replay test. |
+| `Nothing was deleted for <pools> ...` | A persisted pool had no stored key. The key may be an LSA secret (for example through an admin group the script could not see) or an explicit `<machineKey>` applies. Check the app's configuration. |
 | `App pool 'X' did not stop within N seconds` | Long requests are still running. Pools that were running are started again. Retry with a larger `-StopTimeoutSeconds`. |
 | `Could not unload HKU\<SID>` | The profile hive stays loaded until the next reboot. Harmless. |
 
@@ -320,12 +363,20 @@ present anywhere is caught.
 |---|---|
 | `ROTATED` | A key is in place and its thumbprint is not in the baseline. Shows the new thumbprint. |
 | `NOT ROTATED` | The thumbprint matches a baseline key. The old key is still stored. |
-| `NO KEY FOUND` | No stored key. Browse the app and run again. If it stays empty, use an explicit key. Shows `(pool is not running)` when the pool is stopped. |
+| `MEMORY-ONLY (prove with replay test)` | The key is never stored, so there is no thumbprint. The restart rotated it; prove it with the replay test ([section 6a](#6a-memory-only-pools)). |
+| `STALE KEY (unused; delete with script 2)` | A memory-only pool still has an old key in its profile. Run script 2 on that pool. |
+| `LSA SECRET (not readable; use an explicit key)` | LocalSystem or an administrator account. Move the app to an explicit key. |
+| `NO KEY FOUND` | No stored key for a persisted pool. Browse the app and run again. If it stays empty, check whether an explicit `<machineKey>` applies. Shows `(pool is not running)` when the pool is stopped. |
 | `NO BASELINE` | A key exists, but the baseline has no key for this pool, so there is nothing to compare. |
 | `POOL NOT FOUND` | The pool name does not exist on this server. |
 
-The script prints `PASS` and exits with code **0** only if every result is `ROTATED`. Otherwise it
-prints `FAIL` and exits with code **1**.
+Exit codes:
+
+| Code | Printed | Meaning |
+|---|---|---|
+| `0` | `PASS` | Every checked pool shows `ROTATED` |
+| `2` | `CHECK` | Nothing failed, but some pools are `MEMORY-ONLY` and need the replay test as proof |
+| `1` | `FAIL` | Any other status |
 
 ### Parameters
 
@@ -350,7 +401,8 @@ prints `FAIL` and exits with code **1**.
 
 # Use the result in automation
 .\3-Test-AutoGenKeyRotation.ps1 -BaselineCsv C:\KeyRotation\before.csv
-if ($LASTEXITCODE -ne 0) { throw 'Machine key rotation could not be confirmed' }
+if ($LASTEXITCODE -eq 1) { throw 'Machine key rotation could not be confirmed' }
+if ($LASTEXITCODE -eq 2) { Write-Warning 'Memory-only pools: attach replay-test evidence' }
 ```
 
 ### Example output
@@ -392,6 +444,28 @@ Do this per server. Times are approximate.
 
 If step 7, 8 or 10 fails for a pool, give that app an explicit `<machineKey>` instead (see the
 advisory) and repeat steps 7–11 using the replay test as the proof.
+
+### 6a. Memory-only pools
+
+A pool is memory-only when Load User Profile = False, no HKLM `AutoGenKeys\<SID>` key exists, and
+it does not run as LocalSystem or an administrator. Script 1 reports these as `KeyMode: Memory-only`.
+
+1. **Confirm it really is memory-only.** "No thumbprint" can also mean an explicit key that a
+   recycle does not change. Check that no `<machineKey>` with real values applies to the app at any
+   level ([section 2](#find-the-app-pools-that-use-autogenerate)).
+2. **Capture old tokens:** a sign-in cookie and a `__VIEWSTATE` POST; confirm both work.
+3. **Rotate:** run script 2 on the pool (it restarts the pool and deletes any stale profile key),
+   or simply `Restart-WebAppPool -Name <pool>`.
+4. **Prove it:** replay both tokens ([section 7](#7-proving-the-application-uses-the-new-key)).
+   Both must be rejected. Record this as the evidence; script 3 shows `MEMORY-ONLY` and exits
+   with code 2 for these pools.
+5. **If the old cookie still works**, the key is not memory-only: an explicit key or an LSA secret
+   applies. Investigate and move the app to an explicit key.
+
+The post-patch reboot already gave memory-only pools a new key. Every recycle (by default every
+29 hours) and every reboot signs users out. If an app owner needs sign-ins to survive restarts,
+move the app to an explicit, encrypted key; do **not** set Load User Profile to True or run
+`aspnet_regiis -ga`, which would create a persistent key that then needs managing.
 
 ---
 
@@ -476,7 +550,9 @@ time until you trust the results.
 |---|---|---|
 | `Cannot find drive. A drive with the name 'IIS' does not exist` | WebAdministration not loaded or IIS management tools missing | Install *IIS Management Scripts and Tools*; run in 64-bit PowerShell |
 | Every pool shows `No key found` | Session not elevated, or 32-bit PowerShell | Use 64-bit PowerShell as administrator |
-| A pool shows `No key found` even after browsing | Pool runs as an admin account (LSA secret), or a low-privilege account without a profile (memory-only key) | Use an explicit key |
+| A pool shows `No key found` even after browsing | An explicit `<machineKey>` applies, or the pool runs as an admin account the script could not detect | Check the config; use an explicit key |
+| A pool shows `Memory-only` | Load User Profile = False and no HKLM key | Expected; follow [section 6a](#6a-memory-only-pools) |
+| Script 3 exits with code 2 | Some pools are memory-only | Attach replay-test evidence for those pools |
 | Script 3 shows `NOT ROTATED` after script 2 reported deletions | ASP.NET restored the same key, or a second location still holds it | Check `Store` in the output; if the key returns after a reboot, use an explicit key |
 | Script 3 shows `NOT ROTATED` for a pool you did not rotate | That pool's key is unchanged, as expected | Limit the check with `-AppPool` |
 | Script 3 shows `NO BASELINE` | The baseline CSV was taken for different pools | Use the CSV that includes that pool |

@@ -10,9 +10,16 @@
       ROTATED        A key is in place and its thumbprint is not in the baseline.
       NOT ROTATED    The thumbprint matches a key from the baseline. The old key
                      is still stored, so rotation failed for this location.
+      MEMORY-ONLY    LoadUserProfile is False and no HKLM key exists: the key is
+                     never stored and changes at every restart. There is no
+                     thumbprint; prove the rotation with the replay test.
+      STALE KEY      A memory-only pool still has an old key in its profile. It
+                     is not used now, but would come back if LoadUserProfile were
+                     set to True. Delete it with script 2.
+      LSA SECRET     LocalSystem or an administrator account. Not readable by
+                     these scripts; move the app to an explicit <machineKey>.
       NO KEY FOUND   No stored key. Browse the app and run this again. If it stays
-                     empty, the key is memory-only or an LSA secret, and the pool
-                     needs an explicit <machineKey>.
+                     empty, an explicit <machineKey> may apply; check the config.
       NO BASELINE    A key exists but the pool had no key in the baseline, so
                      there is nothing to compare it with.
 
@@ -20,8 +27,10 @@
     they came from, so a key that moved (for example from the profile hive to
     HKLM) is still caught.
 
-    The script ends with exit code 0 if every checked pool shows ROTATED, and 1
-    otherwise, so it can be used in automation.
+    Exit codes, for automation:
+      0  every checked pool shows ROTATED
+      2  nothing failed, but some pools are MEMORY-ONLY and need the replay test
+      1  anything else (NOT ROTATED, STALE KEY, NO KEY FOUND, LSA SECRET, ...)
 
     A changed thumbprint shows the registry holds a new key. To prove the app
     uses it, also replay an old sign-in cookie and an old __VIEWSTATE post: both
@@ -105,6 +114,38 @@ function Read-AutoGenKey($Store) {
     }
     finally { $k.Close() }
 }
+
+function Test-HklmKeyProvisioned([string]$Sid) {
+    # True if an HKLM AutoGenKeys\<SID> key exists (set up by aspnet_regiis -ga or a script).
+    foreach ($ver in '4.0.30319.0', '2.0.50727.0') {
+        foreach ($view in 'Registry64', 'Registry32') {
+            $k = Open-RegKey 'LocalMachine' $view "SOFTWARE\Microsoft\ASP.NET\$ver\AutoGenKeys\$Sid"
+            if ($k) { $k.Close(); return $true }
+        }
+    }
+    $false
+}
+
+function Get-AdminSids {
+    try { @(Get-LocalGroupMember -SID 'S-1-5-32-544' | ForEach-Object { $_.SID.Value }) }
+    catch { Write-Warning 'Could not list the local Administrators group; admin accounts will not be detected.'; @() }
+}
+
+function Get-KeyMode($Pool, [string]$Sid, $AdminSids) {
+    # Where ASP.NET keeps this pool's auto-generated key:
+    #   'LSA secret'          LocalSystem or a local administrator account - these scripts cannot read or rotate it
+    #   'Persisted (HKLM)'    an HKLM AutoGenKeys\<SID> key exists
+    #   'Persisted (profile)' the account's profile is loaded (LoadUserProfile True, NetworkService, LocalService)
+    #   'Memory-only'         LoadUserProfile False and no HKLM key: a new key at every restart
+    #   'Unknown'             the account could not be resolved
+    $type = [string]$Pool.processModel.identityType
+    if ($type -eq 'LocalSystem' -or ($Sid -and $AdminSids -contains $Sid)) { return 'LSA secret' }
+    if (-not $Sid) { return 'Unknown' }
+    if (Test-HklmKeyProvisioned $Sid) { return 'Persisted (HKLM)' }
+    if ($type -in 'NetworkService', 'LocalService') { return 'Persisted (profile)' }
+    if ([string]$Pool.processModel.loadUserProfile -eq 'False') { return 'Memory-only' }
+    'Persisted (profile)'
+}
 #endregion
 
 $baseline = @(Import-Csv -Path $BaselineCsv)
@@ -113,45 +154,57 @@ if ($oldPrints.Count -eq 0) { Write-Warning 'The baseline contains no thumbprint
 
 $names = if ($AppPool) { $AppPool } else { @($baseline.Pool | Select-Object -Unique) }
 $allPools = @(Get-ChildItem IIS:\AppPools)
+$adminSids = Get-AdminSids
+
+function New-Result($Pool, $Mode, $Status, $Created, $New, $Old, $Store) {
+    [pscustomobject]@{ Pool = $Pool; KeyMode = $Mode; Status = $Status; CreatedUtc = $Created
+                       NewThumbprint = $New; OldThumbprint = $Old; Store = $Store }
+}
 
 $results = foreach ($name in $names) {
     $pool = $allPools | Where-Object Name -eq $name
-    if (-not $pool) {
-        [pscustomobject]@{ Pool = $name; Status = 'POOL NOT FOUND'; CreatedUtc = ''; NewThumbprint = ''; OldThumbprint = ''; Store = '' }
-        continue
-    }
+    if (-not $pool) { New-Result $name '' 'POOL NOT FOUND' '' '' '' ''; continue }
     $sid = ConvertTo-Sid (Get-PoolAccount $pool)
+    $mode = Get-KeyMode $pool $sid $adminSids
     $old = (@($baseline | Where-Object { $_.Pool -eq $name -and $_.Thumbprint }).Thumbprint | Select-Object -Unique) -join ' / '
     $hits = @()
     if ($sid) {
         foreach ($s in Get-KeyStores $sid) {
             $h = Read-AutoGenKey $s
-            if ($h) { $hits += [pscustomobject]@{ Store = "$($s.Label): $($s.Path)"; Key = $h } }
+            if ($h) { $hits += [pscustomobject]@{ Store = "$($s.Label): $($s.Path)"; Hive = $s.Hive; Key = $h } }
         }
     }
     if ($hits.Count -eq 0) {
-        $note = if ([string]$pool.state -ne 'Started') { 'NO KEY FOUND (pool is not running)' } else { 'NO KEY FOUND' }
-        [pscustomobject]@{ Pool = $name; Status = $note; CreatedUtc = ''; NewThumbprint = ''; OldThumbprint = $old; Store = '' }
+        $status = switch ($mode) {
+            'Memory-only' { 'MEMORY-ONLY (prove with replay test)' }
+            'LSA secret'  { 'LSA SECRET (not readable; use an explicit key)' }
+            default       { if ([string]$pool.state -ne 'Started') { 'NO KEY FOUND (pool is not running)' } else { 'NO KEY FOUND' } }
+        }
+        New-Result $name $mode $status '' '' $old ''
         continue
     }
     foreach ($h in $hits) {
-        $status = if ($oldPrints -contains $h.Key.Thumbprint) { 'NOT ROTATED' }
+        $status = if ($mode -eq 'Memory-only' -and $h.Hive -eq 'Users') { 'STALE KEY (unused; delete with script 2)' }
+                  elseif ($oldPrints -contains $h.Key.Thumbprint) { 'NOT ROTATED' }
                   elseif (-not $old) { 'NO BASELINE' }
                   else { 'ROTATED' }
-        [pscustomobject]@{
-            Pool = $name; Status = $status; CreatedUtc = $h.Key.CreatedUtc
-            NewThumbprint = $h.Key.Thumbprint; OldThumbprint = $old; Store = $h.Store
-        }
+        New-Result $name $mode $status $h.Key.CreatedUtc $h.Key.Thumbprint $old $h.Store
     }
 }
 
-$results | Format-List Pool, Status, CreatedUtc, NewThumbprint, OldThumbprint, Store
+$results | Format-List Pool, KeyMode, Status, CreatedUtc, NewThumbprint, OldThumbprint, Store
 if ($OutCsv) { $results | Export-Csv -Path $OutCsv -NoTypeInformation }
 
-$bad = @($results | Where-Object Status -ne 'ROTATED')
-if ($bad.Count -eq 0) {
-    Write-Host 'PASS: every checked pool has a new key. Now do the cookie/ViewState replay test and recheck after a reboot.' -ForegroundColor Green
-    exit 0
+$mem = @($results | Where-Object { $_.Status -like 'MEMORY-ONLY*' })
+$bad = @($results | Where-Object { $_.Status -ne 'ROTATED' -and $_.Status -notlike 'MEMORY-ONLY*' })
+if ($bad.Count -gt 0) {
+    Write-Host "FAIL: $($bad.Count) result(s) need attention: $(@($bad.Pool | Select-Object -Unique) -join ', ')" -ForegroundColor Red
+    exit 1
 }
-Write-Host "FAIL: $($bad.Count) result(s) are not ROTATED: $(@($bad.Pool | Select-Object -Unique) -join ', ')" -ForegroundColor Red
-exit 1
+if ($mem.Count -gt 0) {
+    Write-Host "CHECK: no stored keys failed, but these pools are memory-only and have no thumbprint: $(@($mem.Pool | Select-Object -Unique) -join ', ')." -ForegroundColor Yellow
+    Write-Host '       Prove their rotation with the replay test (old cookie and old ViewState rejected after a recycle).' -ForegroundColor Yellow
+    exit 2
+}
+Write-Host 'PASS: every checked pool has a new key. Now do the cookie/ViewState replay test and recheck after a reboot.' -ForegroundColor Green
+exit 0
