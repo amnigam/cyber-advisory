@@ -1,0 +1,4 @@
+# Evidence and secrets produced while running the scripts
+*.csv
+*.reg
+*.log
